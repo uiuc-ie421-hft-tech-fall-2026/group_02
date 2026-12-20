@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exchange replay viewer</title>
+<!-- Issue #72 (docs/operations/live-replay.md): local live viewing plus offline stored
+     replays, one view model (replay_view.js). Issue #70 (docs/operations/replay-demo.md):
+     diagram, book and trade, order lifecycle, and the bundled verified
+     recording (?demo=partial_fill_then_cancel[&at=N]). Issue #64: files are
+     validated against the replay trace contract (replay_contract.js). Issue
+     #66: playback controls (replay_playback.js), ?play=1&speed=X. No external
+     resources. -->
+<style>
+  :root { color-scheme: light dark; --ok: #2e7d32; --warn: #b26a00; --bad: #c62828; --muted: #777; }
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; }
+  header, .controls, .warnings, main { padding: 8px 16px; }
+  header { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; border-bottom: 1px solid #8884; }
+  h1 { font-size: 16px; margin: 0 12px 0 0; }
+  .badge { border-radius: 10px; padding: 2px 10px; border: 1px solid currentColor; font-size: 12px; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  .warnings { margin: 0; list-style: none; }
+  .warnings li { color: var(--bad); font-weight: 600; }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .controls input[type=range] { flex: 1; min-width: 200px; }
+  main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; }
+  table { border-collapse: collapse; width: 100%; font: 12px ui-monospace, monospace; }
+  .scroll-x { overflow-x: auto; }
+  #timeline { max-height: 44vh; position: relative; }
+  #timeline thead { position: sticky; top: 0; background: Canvas; z-index: 1; }
+  main > section { min-width: 0; overflow-x: auto; }
+  #session-panel { padding: 12px 16px; border-bottom: 1px solid #8884; }
+  #session-panel select, #session-panel input { max-width: 100%; }
+  #session-panel details { overflow-x: auto; }
+  #session-result { margin-top: 6px; font-variant-numeric: tabular-nums; }
+  @media (max-width: 800px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+    .controls input { max-width: 100%; }
+    #session-title { overflow-wrap: anywhere; }
+    #timeline { max-height: 32vh; }
+  }
+  th, td { text-align: left; padding: 2px 6px; border-bottom: 1px solid #8882; white-space: nowrap; }
+  tr.current td { background: #8883; }
+  tr.marker td { color: var(--bad); }
+  tbody tr { cursor: pointer; }
+  pre { font: 12px ui-monospace, monospace; white-space: pre-wrap; margin: 0; }
+  tr.related td { font-weight: 700; }
+  tr.future td { opacity: .45; }
+  .recording { padding: 4px 16px; font-size: 12px; border-bottom: 1px solid #8884; }
+  .recording:empty { display: none; }
+  h2 { font-size: 14px; margin: 12px 0 4px; }
+  #diagram { width: 100%; max-width: 640px; height: auto; display: block; }
+  #diagram .node rect { fill: #8881; stroke: currentColor; }
+  #diagram .container { fill: none; stroke: #8888; stroke-dasharray: 6 4; }
+  #diagram .node text, #diagram .label, #diagram .container-label { fill: currentColor; font: 12px system-ui, sans-serif; text-anchor: middle; }
+  #diagram .label { font-weight: 600; paint-order: stroke; stroke: Canvas; stroke-width: 4px; }
+  #diagram .edge { stroke: #8886; stroke-width: 1.5; fill: none; }
+  #diagram .edge.active { stroke-width: 3.5; }
+  #diagram .dot { cursor: pointer; stroke: Canvas; stroke-width: 1.5; }
+  #diagram .dot.selected { stroke: currentColor; stroke-width: 3; }
+  /* Message kinds: one colour each; rejects and undecodable commands dashed. */
+  .kind-new { --kind: #1565c0; } .kind-cancel { --kind: #6a1b9a; } .kind-replace { --kind: #00838f; }
+  .kind-invalid { --kind: #616161; } .kind-accepted { --kind: #2e7d32; } .kind-rejected { --kind: #c62828; }
+  .kind-cancelled { --kind: #8d6e63; } .kind-executed { --kind: #ef6c00; } .kind-replaced { --kind: #00897b; }
+  #diagram .edge.active[class*="kind-"] { stroke: var(--kind); }
+  #diagram .edge.active.kind-rejected, #diagram .edge.active.kind-invalid { stroke-dasharray: 6 3; }
+  #diagram .dot[class*="kind-"] { fill: var(--kind); }
+  .kind-md-update { --kind: #1e88e5; } .kind-md-snapshot { --kind: #8e24aa; }
+  #diagram .node.status-stale rect, .md-status.stale { stroke: var(--bad); }
+  #diagram .node.status-recovering rect, #diagram .node.status-behind rect { stroke: var(--warn); }
+  #diagram .node.status-recovered rect, #diagram .node.status-current rect { stroke: var(--ok); stroke-width: 2; }
+  #diagram .node.away rect { stroke-dasharray: 4 3; }
+  .md-status { font-weight: 700; text-transform: uppercase; }
+  .md-status.stale { color: var(--bad); } .md-status.recovering, .md-status.behind { color: var(--warn); }
+  .md-status.recovered, .md-status.current { color: var(--ok); }
+  .md-books { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; margin: 4px 0; }
+  .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 4px; background: var(--kind); vertical-align: -1px; }
+  .legend .shape::before { background: none; width: auto; height: auto; margin: 0; }
+  .book td, .book th { text-align: right; }
+  .book .ask { color: var(--bad); } .book .bid { color: var(--ok); }
+  .book .order td { color: var(--muted); font-size: 11px; }
+  .trades td, .trades th { text-align: right; }
+  .trades tr.latest td { font-weight: 700; }
+  .lifecycle { margin: 0; padding-left: 18px; font: 12px ui-monospace, monospace; }
+  .lifecycle li { cursor: pointer; }
+  .lifecycle li.current { font-weight: 700; }
+  .lifecycle li:focus, tr[data-index]:focus { outline: 2px solid var(--ok); }
+  .inspector h3 { font-size: 13px; margin: 10px 0 4px; }
+  .fields { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; font-size: 13px; }
+  .fields dt { color: #888; }
+  .fields dd { margin: 0; font-family: ui-monospace, monospace; }
+  tr.selected td { outline: 1px solid currentColor; }
+  .load-error { padding: 6px 16px; color: var(--bad); font-weight: 600; border-bottom: 1px solid #8884; }
+  .load-error[hidden] { display: none; }
+  #play { min-width: 6.5em; }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid #8886; border-radius: 3px; padding: 0 3px; }
+  :root { color-scheme: dark; --ok: #6ae4cb; --warn: #f4c17b; --bad: #ff939c; --muted: #a2b4c7; }
+  html { scroll-padding-top: 88px; }
+  body { background: #0b1321; color: #edf5ff; }
+  header { position: sticky; top: 0; z-index: 4; background: #101c2d; padding: 14px 24px; }
+  h1 { font-size: 19px; letter-spacing: -.035em; }
+  nav { display: flex; flex-wrap: wrap; gap: 4px; margin-inline-start: auto; }
+  nav a { color: #c0d3e7; text-decoration: none; padding: 5px 10px; border-radius: 5px; }
+  nav a:hover, nav a:focus-visible { background: #22344b; color: #fff; }
+  :focus-visible { outline: 2px solid #70e9e0; outline-offset: 3px; }
+  main, .controls, #session-panel, .recording, .warnings { max-width: 1500px; margin-inline: auto; }
+  main { padding: 16px 24px; gap: 14px; }
+  main > section, #session-panel { background: #101c2d; border: 1px solid #283b52; border-radius: 10px; padding: 16px; }
+  #session-panel { margin: 16px auto 0; max-width: calc(1500px - 48px); }
+  #session-panel table { margin-block: 10px; }
+  .controls { padding-inline: 24px; }
+  .controls button, .controls select { background: #19293e; color: #edf5ff; border: 1px solid #435972; padding: 5px 9px; border-radius: 5px; }
+  #demo { background: #72e0d3; color: #10232b; border-color: #72e0d3; font-weight: 700; }
+  h2 { font-size: 18px; letter-spacing: -.025em; margin-block: 8px; }
+  #diagram { background: #0c1727; border-radius: 8px; }
+  #distribution meter { width: min(28vw, 180px); }
+  #quantile-profile { display: grid; gap: 6px; max-width: 580px; margin-block: 12px; }
+  .quantile { display: grid; grid-template-columns: 42px minmax(0, 1fr) 105px; align-items: center; gap: 8px; }
+  .quantile meter { width: 100%; accent-color: #72e0d3; }
+  .quantile output { text-align: right; font-variant-numeric: tabular-nums; }
+  #timeline th { color: #b9cce1; }
+  #diagram .kind-new { --kind: #68dff6; }
+  #diagram .kind-cancel { --kind: #c4a5ff; }
+  #diagram .kind-replace { --kind: #91a3ff; }
+  #diagram .kind-accepted { --kind: #6ae4cb; }
+  #diagram .kind-executed { --kind: #ffc686; }
+  @media (max-width: 800px) {
+    header { position: static; padding: 12px; }
+    nav { margin-inline-start: 0; }
+    main, .controls { padding-inline: 12px; }
+    #session-panel { margin-inline: 12px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Exchange Workbench</h1>
+  <span id="connection" class="badge muted">offline</span>
+  <span id="mode" class="badge ok">live</span>
+  <span id="writer" class="badge muted">writer: unknown</span>
+  <span id="counts" class="muted"></span>
+  <nav aria-label="Workbench">
+    <a href="#flow">Flow</a>
+    <a href="#market">Market</a>
+    <a id="performance-nav" href="#performance" hidden>Performance</a>
+  </nav>
+</header>
+<section id="session-panel" hidden aria-labelledby="performance">
+  <h2 id="performance">Run performance</h2>
+  <strong id="session-title"></strong>
+  <div class="scroll-x">
+    <table><thead><tr><th>Role</th><th>CPU</th><th>Available MiB</th><th>Service RSS MiB</th><th>RX KiB/s</th>
+      <th>TX KiB/s</th><th>Commands/s</th><th>Events/s</th><th>Backpressure</th><th>Timeouts</th>
+    </tr></thead><tbody id="resources"></tbody></table>
+  </div>
+  <details><summary>Recent CPU usage · 1 second samples</summary>
+    <canvas id="usage" width="600" height="100" style="max-width:100%"></canvas>
+    <div>Host (blue) and guest (orange) · 0–100% · last 30 samples</div>
+  </details>
+  <details><summary>Aeron transport positions</summary>
+    <p>Sender and receiver positions are sampled independently. The byte difference is approximate.</p>
+    <table><thead><tr><th>Stream</th><th>Receiver</th><th>Sent bytes</th><th>Received bytes</th><th>Difference</th></tr></thead>
+    <tbody id="transport-positions"></tbody></table>
+  </details>
+  <div id="session-result"></div>
+  <details id="comparison">
+    <summary>Compare with saved run metadata</summary>
+    <label>Saved run <select id="saved-run"><option value="">Select a run</option></select></label>
+    <label>Trial metadata <input id="comparison-file" type="file" accept=".txt"></label>
+    <p id="comparison-result" role="status"></p>
+  </details>
+  <details><summary>Accepted-order distribution</summary>
+    <table><thead><tr><th>Bucket lower bound range (µs)</th><th>Samples</th><th>Distribution</th></tr></thead>
+    <tbody id="distribution"></tbody></table>
+  </details>
+  <div id="quantile-profile" role="group" aria-label="Accepted order RTT quantiles"></div>
+</section>
+<div id="recording" class="recording"></div>
+<div id="load-error" class="load-error" role="alert" hidden></div>
+<ul id="warnings" class="warnings" aria-live="polite"></ul>
+<div class="controls" role="toolbar" aria-label="Playback">
+  <button id="restart" type="button" title="Back to the first entry (Home)">&#9198; Restart</button>
+  <button id="back" type="button" title="Back one entry; pauses (Left arrow)">&#9664; Step</button>
+  <button id="play" type="button" title="Play or pause (Space)">&#9654; Play</button>
+  <button id="forward" type="button" title="Forward one entry; pauses (Right arrow)">Step &#9654;</button>
+  <label>Speed <select id="speed" aria-label="Playback speed"></select></label>
+  <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Playback position">
+  <span id="position" class="muted"></span>
+  <span id="recorded" class="muted" title="Recorded time of this entry: offset from the run's first event on the same clock. Display only; playback runs at its own pace."></span>
+  <button id="live" type="button">Return to live</button>
+</div>
+<div class="controls">
+  <label>Open replay file <input id="file" type="file" accept=".jsonl,.json,.txt"></label>
+  <button id="demo" type="button" title="viewer/recordings/partial_fill_then_cancel.jsonl">Play example order</button>
+  <button id="synthetic" type="button" title="tests/fixtures/replay/synthetic_partial_fill_then_cancel.jsonl">Load synthetic example</button>
+  <button id="synthetic-hops" type="button" title="tests/fixtures/replay/synthetic_gateway_hops.jsonl">Load synthetic gateway hops</button>
+  <button id="md-demo" type="button" title="viewer/recordings/md_gap_recovery.jsonl (captured, issue #71)">Load market-data recovery</button>
+  <button id="save" type="button">Save buffered history</button>
+  <span class="muted"><kbd>Space</kbd> play/pause, <kbd>&larr;</kbd> <kbd>&rarr;</kbd> step, <kbd>Home</kbd> restart</span>
+</div>
+<main>
+  <section>
+    <h2 id="flow">Order flow</h2>
+    <svg id="diagram" viewBox="0 0 640 200" role="img" aria-label="Messages between participants and the exchange"></svg>
+    <div id="legend" class="legend"></div>
+    <h2>Timeline</h2>
+    <div class="scroll-x" id="timeline"><table>
+      <thead><tr><th>seq</th><th>route</th><th>msg</th><th>client</th><th>ids</th><th>side</th><th>price</th><th>qty</th><th>leaves</th><th>resting</th><th>recorded</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </section>
+  <section>
+    <h2 id="market">Market state</h2>
+    <div id="md-panel" hidden>
+      <h2>Market data (#71)</h2>
+      <div id="md-summary"></div>
+      <div class="md-books">
+        <div><h3>Subscriber's book</h3><table id="md-subscriber" class="trades"></table></div>
+        <div><h3>Exchange published</h3><table id="md-exchange" class="trades"></table></div>
+      </div>
+      <p id="md-check" class="muted"></p>
+    </div>
+    <div id="exchange-panels">
+    <h2>Book</h2>
+    <div id="book" class="muted">No verified book yet.</div>
+    <h2>Latest trade</h2>
+    <div id="trade" class="muted">No trade yet.</div>
+    <h2>Trades</h2>
+    <table id="trades" class="trades"></table>
+    </div>
+    <h2>Selected entry <span id="detail-source" class="muted"></span></h2>
+    <div id="inspector" class="inspector">
+      <p id="inspect-title" class="muted">Nothing yet.</p>
+      <dl id="fields" class="fields"></dl>
+      <h3 id="lifecycle-heading">Order lifecycle <span id="inspect-order" class="muted"></span></h3>
+      <ol id="lifecycle" class="lifecycle"></ol>
+      <h3 id="links-heading">Linked</h3>
+      <ul id="links" class="lifecycle"></ul>
+      <details><summary>Raw line</summary><pre id="detail" class="muted">Nothing yet.</pre></details>
+    </div>
+  </section>
+</main>
+<script src="replay_contract.js"></script>
+<script src="replay_view.js"></script>
+<script src="replay_playback.js"></script>
+<script src="replay_flow.js"></script>
+<script src="replay_inspect.js"></script>
+<script src="replay_md.js"></script>
+<script>
+"use strict";
+const session = new ReplaySession({ capacity: 5000 });
+const playback = new ReplayPlayback.PlaybackController(session);
+const $ = (id) => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
+const ROWS_BEFORE = 150, ROWS_AFTER = 50;
+const TICK_MS = 50;
+let pending = false;
+let loadError = ""; // the last file that could not be opened; the view keeps the previous one
+
+function cell(row, text) { const td = document.createElement("td"); td.textContent = text === undefined ? "" : String(text); row.appendChild(td); }
+function element(tag, attrs, text) {
+  const node = tag.startsWith("svg:") ? document.createElementNS(SVG, tag.slice(4)) : document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) node.setAttribute(key, String(value));
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function describe(item) {
+  if (item.type === "gap") return ["", "", "GAP", "", (item.source || "tap") + " missed " + item.missed];
+  if (item.type === "status") return ["", "", "STATUS", "", item.state];
+  if (item.type === "checkpoint") return ["", "", "BOOK CHECK", "", "after step " + item.step + " (seq " + item.afterSeq + "): " + item.resting.length + " resting"];
+  // Market data (format version 2, issue #71).
+  const levels = (list) => (list.length ? list.map((l) => l.side + " " + l.quantity + "@" + l.priceTicks).join(", ") : "empty");
+  if (item.type === "md") {
+    const what = item.msg === "LevelUpdate" ? "md seq " + item.sequence + " " + item.side + " " + item.quantity + "@" + item.priceTicks
+      : item.msg === "SnapshotLevel" ? "snapshot " + item.snapshotId + " level " + item.levelIndex + ": " + item.side + " " + item.quantity + "@" + item.priceTicks
+      : "snapshot " + item.snapshotId + " at md seq " + item.sequence + ", " + item.levelCount + " levels";
+    return [item.seq, "feed", item.msg, "", what];
+  }
+  if (item.type === "book") {
+    return ["", "", item.state === "published" ? "PUBLISHED" : "SUBSCRIBER " + item.state.toUpperCase(), "",
+      "md seq " + item.sequence + ": " + levels(item.levels) + (item.failure && item.state !== "synchronized" ? " (" + item.failure + ")" : "")];
+  }
+  if (item.type === "subscription") return ["", "", "SUBSCRIPTION", "", "subscriber " + item.state];
+  const route = item.from !== undefined ? "from " + item.from : item.to !== undefined ? "to " + item.to : "";
+  const ids = [item.clientOrderId, item.cancelClientOrderId, item.replaceClientOrderId, item.origClientOrderId && "orig " + item.origClientOrderId, item.orderId && "order " + item.orderId, item.tradeId && "trade " + item.tradeId].filter(Boolean).join(" ");
+  return [item.seq, route, item.msg, item.clientId, ids];
+}
+
+function renderRecording() {
+  const h = session.model.header;
+  const box = $("recording");
+  const error = $("load-error");
+  error.hidden = !loadError;
+  error.textContent = loadError;
+  if (!h) { box.textContent = ""; return; }
+  const run = h.run || {};
+  const v = h.verification || {};
+  const source = (run.provenance && run.provenance.source) || {};
+  const host = (run.provenance && run.provenance.host) || {};
+  const book = (v.bookAfterEachStep || []).map((b) => Object.entries(b).map(([side, levels]) => levels.map((l) => side + " " + l.quantity + "@" + l.priceTicks).join(" ")).join(" ") || "empty").join(" → ");
+  const origin = run.origin === "synthetic" ? "SYNTHETIC trace " : "Recording ";
+  const captured = run.capturedAt ? ", captured " + run.capturedAt +
+    " from " + (source.commit ? source.commit.slice(0, 12) : "unknown commit") + (source.changedPaths && source.changedPaths.length ? " + local changes" : "") +
+    " on " + (host.os || host.system || "unknown host") + " " + (host.machine || "") : "";
+  const verified = v.commands !== undefined ? ". Verified at packaging: " + v.commands + " commands, " + v.replies + " replies, " +
+    (v.trades || []).map((t) => "trade " + t.tradeId + " " + t.quantity + "@" + t.priceTicks).join(", ") + "; book " + book : "";
+  box.textContent = origin + run.scenario + " (format " + h.format + " v" + h.formatVersion + ")" + captured + verified + ".";
+}
+
+// Order flow (issue #67): nodes and edges from the trace's observed
+// connections (replay_flow.js). A gateway and matching engine appear only when
+// the trace observed hops through them; otherwise the exchange is one node.
+// The message at the playback position is a dot moving along its edge: colour
+// for its kind, a circle for a command and a square for a reply, and an arrow
+// in its direction. Clicking a dot pauses and selects that event.
+let animatedDot = null; // the event whose dot last crossed its edge
+function renderDiagram(index) {
+  const svg = $("diagram");
+  const graph = ReplayFlow.flowGraph(session.model);
+  const dot = index >= 0 ? ReplayFlow.dotAt(session.model, index) : null;
+  const selected = session.selected();
+  svg.setAttribute("viewBox", "0 0 " + graph.width + " " + graph.height);
+  const parts = [];
+  const defs = element("svg:defs");
+  for (const [id, fill] of [["arrow", "#8886"], ["arrow-active", "context-stroke"]]) {
+    const marker = element("svg:marker", { id, viewBox: "0 0 10 10", refX: 10, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto" });
+    marker.appendChild(element("svg:path", { d: "M0,0 L10,5 L0,10 z", fill }));
+    defs.appendChild(marker);
+  }
+  parts.push(defs);
+  if (graph.container) {
+    const c = graph.container;
+    parts.push(element("svg:rect", { class: "container", x: c.x, y: c.y, width: c.w, height: c.h, rx: 10 }));
+    parts.push(element("svg:text", { class: "container-label", x: c.x + c.w / 2, y: c.y + 16 }, c.name));
+  }
+  let activeId = null, activeLine = null;
+  graph.edges.forEach((edge, i) => {
+    const line = ReplayFlow.edgeLine(graph, edge);
+    if (!line) return;
+    const active = dot && dot.edge === edge.key;
+    const id = "edge-" + i;
+    const attrs = { id, class: "edge" + (active ? " active kind-" + dot.kind : ""), d: "M" + line.x1 + "," + line.y1 + " L" + line.x2 + "," + line.y2,
+      "data-edge": edge.from + ">" + edge.to, "marker-end": active ? "url(#arrow-active)" : "url(#arrow)" };
+    const path = element("svg:path", attrs);
+    path.appendChild(element("svg:title", {}, edge.from + " → " + edge.to + ": " +
+      Object.entries(edge.messages).map(([msg, n]) => msg + " " + n).join(", ") + (edge.observer ? " (observed by " + edge.observer + ")" : "")));
+    parts.push(path);
+    if (active) { activeId = id; activeLine = line; }
+  });
+  // A subscriber's box shows its book's status at this position (issue #71).
+  const feed = ReplayMarketData.hasMarketData(session.model) ? ReplayMarketData.marketDataAt(session.model, index) : null;
+  for (const node of graph.nodes) {
+    const sub = feed && feed.subscribers.find((x) => x.at === node.id);
+    const g = element("svg:g", { class: "node" + (sub ? " status-" + sub.status + (sub.subscribed ? "" : " away") : ""), "data-node": node.id,
+      ...(sub ? { "data-status": sub.status } : {}) });
+    g.appendChild(element("svg:rect", { x: node.x - node.w / 2, y: node.y - node.h / 2, width: node.w, height: node.h, rx: 6 }));
+    g.appendChild(element("svg:text", { x: node.x, y: node.y + 4 }, node.name + (node.kind === "client" ? " (client " + node.route + ")" : sub ? " (" + sub.status + ")" : "")));
+    parts.push(g);
+  }
+  if (dot && activeId) {
+    const reply = dot.direction === "reply";
+    const isSelected = selected && selected.index === dot.index;
+    const marker = reply ? element("svg:rect", { x: -6, y: -6, width: 12, height: 12 })
+      : dot.direction === "feed" ? element("svg:path", { d: "M0,-8 L8,0 L0,8 L-8,0 z" }) : element("svg:circle", { r: 7 });
+    marker.setAttribute("class", "dot kind-" + dot.kind + " " + dot.direction + (isSelected ? " selected" : ""));
+    for (const [key, value] of Object.entries({ index: dot.index, edge: dot.from + ">" + dot.to, kind: dot.kind, direction: dot.direction, msg: dot.msg })) {
+      marker.setAttribute("data-" + key, String(value));
+    }
+    // A new event's dot crosses its edge in time with playback: one step lasts
+    // stepMs x 100 / speed ms and the dot takes 60% of it, clamped. Other
+    // renders (a selection, a live message elsewhere) leave it at rest at the
+    // receiving end. begin="indefinite" + beginElement() starts it now: an
+    // inserted animation with the default begin is timed from page load and
+    // would already be over.
+    let motion = null;
+    if (animatedDot !== dot.index) {
+      animatedDot = dot.index;
+      const seconds = Math.min(0.6, Math.max(0.15, playback.stepMs * 100 / playback.speed * 0.6 / 1000));
+      motion = element("svg:animateMotion", { dur: seconds.toFixed(2) + "s", begin: "indefinite", fill: "freeze" });
+      motion.appendChild(element("svg:mpath", { href: "#" + activeId }));
+      marker.appendChild(motion);
+      // Until the animation starts, the dot waits at the sender.
+      marker.setAttribute("transform", "translate(" + activeLine.x1 + "," + activeLine.y1 + ")");
+    } else {
+      marker.setAttribute("transform", "translate(" + activeLine.x2 + "," + activeLine.y2 + ")");
+    }
+    marker.setAttribute("data-animated", String(motion !== null));
+    marker.appendChild(element("svg:title", {}, dot.label + " (click or Enter to select)"));
+    // Selecting pauses playback there and exposes the event as the selection.
+    const choose = () => chooseEvent(dot.index, "diagram");
+    marker.setAttribute("tabindex", "0");
+    marker.setAttribute("role", "button");
+    marker.setAttribute("aria-label", "Select " + dot.label);
+    marker.addEventListener("click", choose);
+    marker.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); choose(); } });
+    parts.push(marker);
+    // Label above the edge, and clear of any box under its midpoint.
+    const mx = (activeLine.x1 + activeLine.x2) / 2;
+    let my = (activeLine.y1 + activeLine.y2) / 2 - 12;
+    for (const node of graph.nodes) {
+      if (Math.abs(mx - node.x) < node.w / 2 + 40 && my > node.y - node.h / 2 - 6 && my < node.y + node.h / 2 + 6) my = node.y - node.h / 2 - 8;
+    }
+    parts.push(element("svg:text", { class: "label", x: mx, y: my }, dot.label));
+  } else {
+    animatedDot = null;
+  }
+  const hadFocus = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("dot");
+  svg.replaceChildren(...parts);
+  if (hadFocus) { const again = svg.querySelector(".dot"); if (again) again.focus(); }
+  const motion = svg.querySelector("animateMotion");
+  if (motion && typeof motion.beginElement === "function") {
+    motion.parentNode.removeAttribute("transform"); // the motion places it from now on
+    motion.beginElement();
+  }
+  svg.setAttribute("data-flow", dot ? dot.from + ">" + dot.to + ":" + dot.msg + ":" + dot.seq : "");
+  svg.setAttribute("data-nodes", graph.nodes.map((n) => n.id).join(","));
+  svg.setAttribute("data-edges", graph.edges.map((e) => e.from + ">" + e.to).join(","));
+  svg.setAttribute("data-finer", String(graph.finer));
+  // Legend: the kinds this trace contains, and the two shapes.
+  const kinds = [...new Set(graph.edges.flatMap((e) => Object.keys(e.messages)))];
+  $("legend").replaceChildren(...kinds.map((msg) => element("span", { class: "kind-" + (ReplayFlow.KINDS[msg] || "other") }, msg)),
+    element("span", { class: "shape muted" }, "● command (to the exchange)  ■ reply (from it)" + (feed ? "  ◆ market data (to a subscriber)" : "")));
+}
+
+// Book panel (issue #68): only confirmed checkpoints, never a book derived
+// from the messages. Between checkpoints it shows the previous one and names
+// the events it does not reflect yet.
+function renderBook(index) {
+  const box = $("book");
+  const book = session.model.bookAt(index);
+  if (!book) {
+    box.className = "muted";
+    box.textContent = "No confirmed book yet. The book is shown only from exchange checkpoints; this run has none at or before this position.";
+    box.removeAttribute("data-step");
+    box.removeAttribute("data-pending");
+    return;
+  }
+  box.className = "";
+  box.setAttribute("data-step", book.step);
+  box.setAttribute("data-pending", book.pending.map((p) => p.seq).join(","));
+  const parts = [element("div", { class: "muted" }, "Checkpoint: the exchange's book after step " + book.step + " (after seq " + book.afterSeq + ")" + (book.pending.length ? "" : ", current"))];
+  if (book.pending.length) {
+    parts.push(element("div", { class: "warn", "data-pending-note": "true" },
+      "Not yet reflected (no checkpoint since): " + book.pending.map((p) => "seq " + p.seq + " " + p.msg).join(", ")));
+  }
+  if (!book.asks.length && !book.bids.length) {
+    parts.push(element("div", { "data-empty": "true" }, "Book empty"));
+  } else {
+    const table = element("table", { class: "book" });
+    const head = element("tr");
+    ["side", "price", "quantity", "orders"].forEach((h) => head.appendChild(element("th", {}, h)));
+    table.appendChild(head);
+    const row = (side, level) => {
+      const tr = element("tr", { class: side === "Sell" ? "ask" : "bid", "data-level": side + ":" + level.priceTicks + ":" + level.quantity });
+      [side, level.priceTicks, level.quantity, level.orders.length].forEach((v) => cell(tr, v));
+      table.appendChild(tr);
+      for (const order of level.orders) { // priority order within the level
+        const detail = element("tr", { class: "order", "data-order": order.orderId + ":" + order.leavesQuantity });
+        ["", "order " + order.orderId, order.leavesQuantity, session.model.participantName(order.clientId) + " #" + order.clientOrderId].forEach((v) => cell(detail, v));
+        table.appendChild(detail);
+      }
+    };
+    [...book.asks].reverse().forEach((level) => row("Sell", level)); // best ask nearest the bids
+    book.bids.forEach((level) => row("Buy", level));
+    parts.push(table);
+  }
+  box.replaceChildren(...parts);
+}
+
+function tradeSide(trade, role) {
+  const s = trade[role];
+  return s ? session.model.participantName(s.clientId) + " " + s.side + " (order " + s.orderId + ")" : "report not seen yet";
+}
+
+// Trade panels (issue #68): one entry per trade, built from its two execution
+// reports grouped by tradeId; repeated reports are counted once.
+function renderTrade(index) {
+  const box = $("trade");
+  const trade = session.model.tradeAt(index);
+  if (!trade) { box.className = "muted"; box.textContent = "No trade yet."; box.removeAttribute("data-trade"); return; }
+  box.className = trade.consistent ? "" : "bad";
+  box.setAttribute("data-trade", trade.tradeId + ":" + trade.quantity + "@" + trade.priceTicks + ":" + trade.reports.length);
+  box.textContent = "Trade " + trade.tradeId + ": " + trade.quantity + " @ " + trade.priceTicks + " ticks. Maker: " + tradeSide(trade, "maker") +
+    ". Taker: " + tradeSide(trade, "taker") + "." + (trade.complete ? "" : " " + trade.reports.length + " of 2 execution reports so far.") +
+    (trade.duplicates ? " " + trade.duplicates + " repeated report(s) ignored." : "") + (trade.consistent ? "" : " Reports disagree!");
+}
+
+function renderTrades(index) {
+  const table = $("trades");
+  const trades = session.model.tradesAt(index);
+  const latest = session.model.tradeAt(index);
+  const head = element("tr");
+  ["trade", "quantity", "price", "maker", "taker", "reports"].forEach((h) => head.appendChild(element("th", {}, h)));
+  const rows = trades.map((trade) => {
+    const tr = element("tr", { "data-trade-row": trade.tradeId + ":" + trade.quantity + "@" + trade.priceTicks + ":" + trade.reports.length,
+      class: (latest && latest.tradeId === trade.tradeId ? "latest" : "") + (trade.consistent ? "" : " bad") });
+    [trade.tradeId, trade.quantity, trade.priceTicks, tradeSide(trade, "maker"), tradeSide(trade, "taker"), trade.reports.length + "/2"].forEach((v) => cell(tr, v));
+    return tr;
+  });
+  table.replaceChildren(...(rows.length ? [head, ...rows] : []));
+}
+
+// Shared event selection (issues #67, #69). A dot, a timeline row and a
+// lifecycle or linked entry all select through here: playback pauses on that
+// event and it becomes the session's selection, so every way of choosing an
+// event resolves to the same one.
+let selectedFrom = "";
+function chooseEvent(index, from) {
+  playback.pause();
+  session.model.seek(index);
+  session.select(index);
+  selectedFrom = from;
+  schedule();
+}
+// Click or Enter on an element selects history entry `index`.
+function activate(node, index) {
+  node.setAttribute("tabindex", "0");
+  node.addEventListener("click", () => chooseEvent(index, node.tagName === "TR" ? "timeline" : "inspector"));
+  node.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); node.click(); }
+  });
+}
+
+// Inspector (issue #69): the entry at the playback position, which is the
+// selection when one was made there (replay_inspect.js).
+function renderInspector(index, selected) {
+  const view = index >= 0 ? ReplayInspect.inspect(session.model, index) : null;
+  const panel = $("inspector");
+  panel.setAttribute("data-index", view ? String(index) : "");
+  $("detail").setAttribute("data-selected", selected ? String(selected.index) : "");
+  const sources = { diagram: "(selected in the order flow)", timeline: "(selected in the timeline)", inspector: "(selected from a link)" };
+  $("detail-source").textContent = selected ? sources[selectedFrom] || "(selected)" : view ? "(at the playback position)" : "";
+  $("inspect-title").textContent = view ? view.title : "Nothing yet.";
+  $("inspect-title").className = view ? "" : "muted";
+  $("fields").replaceChildren(...(view ? view.fields.flatMap((f) => [element("dt", {}, f.label), element("dd", { "data-field": f.field }, f.value)]) : []));
+  $("inspect-order").textContent = view && view.order ? view.order : "";
+  const links = view ? view.links.filter((l) => l.relation !== "lifecycle") : [];
+  $("links").replaceChildren(...links.map((l) => { const li = element("li", { "data-link": l.relation, "data-target": l.index }, l.label); activate(li, l.index); return li; }));
+  $("links-heading").hidden = links.length === 0;
+  $("lifecycle-heading").hidden = !view || view.kind !== "event";
+  const current = session.model.current();
+  $("detail").textContent = current ? JSON.stringify(current, null, 2) : "Nothing yet.";
+}
+
+// Market-data recovery (issue #71): each subscriber's book status at this
+// position, from the captured consumer states (replay_md.js), beside the book
+// the exchange had published. Shown only for traces with market data.
+function renderMarketData(index) {
+  const panel = $("md-panel");
+  const shown = ReplayMarketData.hasMarketData(session.model);
+  panel.hidden = !shown;
+  // A market-data-only trace has no orders: the order book and trade panels would only say so.
+  $("exchange-panels").hidden = shown && !session.model.history.some((item) => item.type === undefined && typeof item.msg === "string");
+  if (!shown) return;
+  const view = ReplayMarketData.marketDataAt(session.model, index);
+  const sub = view.subscribers[0];
+  const levelRows = (levels) => {
+    const head = element("tr");
+    ["side", "price", "quantity"].forEach((h) => head.appendChild(element("th", {}, h)));
+    return levels.length ? [head, ...levels.map((l) => {
+      const tr = element("tr", { "data-md-level": l.side + ":" + l.priceTicks + ":" + l.quantity });
+      [l.side, l.priceTicks, l.quantity].forEach((v) => cell(tr, v));
+      return tr;
+    })] : [element("tr", {}, "empty")];
+  };
+  $("md-exchange").replaceChildren(...(view.published ? levelRows(view.published.levels) : []));
+  const summary = $("md-summary");
+  summary.setAttribute("data-status", sub ? sub.status : "");
+  summary.setAttribute("data-sequence", sub ? String(sub.sequence) : "");
+  summary.setAttribute("data-published", view.published ? String(view.published.sequence) : "");
+  if (!sub) {
+    summary.textContent = "No subscriber evidence yet.";
+    $("md-subscriber").replaceChildren();
+    $("md-check").textContent = "";
+    $("md-check").setAttribute("data-matches", "");
+    return;
+  }
+  const explain = {
+    recovering: "no book yet: waiting for a usable snapshot",
+    stale: sub.gap ? "sequence gap: expected md seq " + sub.gap.expected + ", received " + sub.gap.received + "; the old book is kept for display only"
+      : "the book is kept for display only (" + (sub.failure || "not synchronized") + ")",
+    recovered: "synchronized again from the snapshot and the buffered updates",
+    current: "synchronized at the exchange's latest sequence",
+    behind: "synchronized; the exchange has published newer sequences",
+  };
+  summary.replaceChildren(element("span", { class: "md-status " + sub.status }, sub.status), " " + sub.name + " at md seq " + sub.sequence +
+    (view.published ? ", exchange published md seq " + view.published.sequence : "") + ". " + explain[sub.status] +
+    (sub.subscribed ? "" : " The subscriber has left the feed."));
+  $("md-subscriber").replaceChildren(...(sub.index >= 0 ? levelRows(sub.levels) : []));
+  const check = $("md-check");
+  check.setAttribute("data-matches", sub.matches === null ? "" : String(sub.matches));
+  check.textContent = sub.matches === true ? "Verified: equals the book the exchange published at md seq " + sub.sequence + "."
+    : sub.matches === false ? "MISMATCH: differs from the book the exchange published at md seq " + sub.sequence + "."
+    : sub.state === "stale" ? "Not verified: a stale book is not compared." : "";
+  check.className = sub.matches === false ? "bad" : "muted";
+}
+
+function renderLifecycle(index) {
+  const list = $("lifecycle");
+  const members = session.model.related(index);
+  list.replaceChildren(...members.map((i) => {
+    const item = session.model.history[i];
+    const li = element("li", { "data-index": i, class: i === index ? "current" : "" },
+      ReplayInspect.describe(session.model, i) + (i > index ? " (later)" : ""));
+    activate(li, i);
+    return li;
+  }));
+  return new Set(members);
+}
+
+function render() {
+  pending = false;
+  const s = session.model.summary();
+  const connection = $("connection");
+  connection.textContent = s.connection;
+  connection.className = "badge " + (s.connection === "live" ? "ok" : s.connection === "disconnected" ? "bad" : "muted");
+  $("mode").textContent = s.mode;
+  $("mode").className = "badge " + (s.mode === "live" ? "ok" : "warn");
+  $("writer").textContent = "writer: " + s.writer;
+  $("writer").className = "badge " + (s.writer === "live" ? "ok" : s.writer === "exited" ? "bad" : "muted");
+  $("counts").textContent = s.entries + " buffered, " + s.missed + " missed, " + s.trimmed + " trimmed";
+  $("position").textContent = s.entries ? (s.position + 1) + " / " + s.entries : "";
+  $("position").setAttribute("data-position", String(s.position));
+  renderPlayback(s.position);
+  renderRecording();
+  const warnings = $("warnings");
+  warnings.replaceChildren(...session.model.warnings().map((text) => { const li = document.createElement("li"); li.textContent = text; return li; }));
+  const scrub = $("scrub");
+  scrub.max = String(Math.max(0, s.entries - 1));
+  scrub.value = String(Math.max(0, s.position));
+  renderDiagram(s.position);
+  renderBook(s.position);
+  renderTrade(s.position);
+  renderTrades(s.position);
+  renderMarketData(s.position);
+  const selected = session.selected();
+  const related = renderLifecycle(s.position);
+  const rows = $("rows");
+  const first = Math.max(0, s.position - ROWS_BEFORE);
+  const last = session.model.live ? s.position : Math.min(s.entries - 1, s.position + ROWS_AFTER);
+  const fragment = document.createDocumentFragment();
+  for (let index = first; index <= last; index++) {
+    const item = session.model.history[index];
+    const row = document.createElement("tr");
+    const [seq, route, msg, client, ids] = describe(item);
+    const time = ReplayPlayback.recordedTime(session.model, index);
+    [seq, route, msg, client, ids, item.side, item.priceTicks ?? item.fillPriceTicks, item.quantity ?? item.fillQuantity ?? item.cancelledQuantity, item.leavesQuantity, typeof item.resting === "number" ? item.resting : "",
+      time ? ReplayPlayback.formatOffset(time.offsetNs, time.exact) : ""].forEach((v) => cell(row, v));
+    const classes = [];
+    if (item.type) classes.push("marker");
+    if (index === s.position) classes.push("current");
+    if (index > s.position) classes.push("future");
+    if (related.has(index) && index !== s.position) classes.push("related");
+    row.setAttribute("data-index", index);
+    if (selected && selected.index === index) classes.push("selected");
+    row.className = classes.join(" ");
+    activate(row, index);
+    fragment.appendChild(row);
+  }
+  // Keep keyboard focus on the same entry across the redraw.
+  const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest("#rows tr, #lifecycle li");
+  const refocus = focused ? [focused.parentElement.id, focused.getAttribute("data-index")] : null;
+  rows.replaceChildren(fragment);
+  renderInspector(s.position, selected);
+  if (refocus) { const again = document.querySelector("#" + refocus[0] + " [data-index='" + refocus[1] + "']"); if (again) again.focus(); }
+  const currentRow = rows.querySelector("tr.current");
+  // Follow the current event inside the timeline without moving the page.
+  if (currentRow) {
+    const timeline = $("timeline");
+    const top = currentRow.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
+    const header = timeline.querySelector("thead").offsetHeight;
+    if (top < header) timeline.scrollTop += top - header;
+    else if (top + currentRow.offsetHeight > timeline.clientHeight) {
+      timeline.scrollTop += top + currentRow.offsetHeight - timeline.clientHeight;
+    }
+  }
+}
+function schedule() { if (!pending) { pending = true; requestAnimationFrame(render); } }
+
+// Playback controls (issue #66). The position is the model's; the controller
+// only moves it, so every panel follows play, step, scrub and restart alike.
+function renderPlayback(position) {
+  const live = session.model.live;
+  const play = $("play");
+  const state = playback.playing ? "playing" : live ? "live" : "paused";
+  play.innerHTML = playback.playing || live ? "&#10074;&#10074; Pause" : "&#9654; Play";
+  play.setAttribute("data-state", state);
+  $("speed").value = String(playback.speed);
+  $("speed").setAttribute("data-speed", String(playback.speed));
+  const recorded = position >= 0 ? ReplayPlayback.recordedTime(session.model, position) : null;
+  $("recorded").textContent = recorded ? "recorded " + ReplayPlayback.formatOffset(recorded.offsetNs, recorded.exact) + (recorded.clock ? " (" + recorded.clock + ")" : "") : "";
+}
+
+// One timer drives playback while it plays. Elapsed time is measured, so a
+// late or throttled tick catches up exactly instead of drifting.
+let timer = null, lastTick = 0;
+function tick() {
+  timer = null;
+  const now = performance.now();
+  const moved = playback.advance(now - lastTick);
+  lastTick = now;
+  if (moved || !playback.playing) render();
+  if (playback.playing) timer = setTimeout(tick, TICK_MS);
+}
+function startTicking() {
+  if (playback.playing && timer === null) {
+    lastTick = performance.now();
+    timer = setTimeout(tick, TICK_MS);
+  }
+}
+function control(action) { action(); startTicking(); schedule(); }
+
+// Replaces the view with a stored recording, paused at `at` (default: start).
+// Loads into a fresh model that replaces the view only if it parses; this
+// also closes the live stream (ReplaySession.loadText). Throws on a bad file.
+// `at` is a position or a list of positions visited in order (each one
+// seeked and rendered), so a presentation or check can step back and forth
+// within one loaded recording.
+function showRecording(text, at) {
+  const model = session.loadText(text);
+  playback.pause();
+  loadError = "";
+  const path = Array.isArray(at) ? at : [Number.isInteger(at) ? at : 0];
+  for (const position of path) {
+    model.seek(position);
+    render();
+  }
+}
+
+// Bundled recordings are scripts (viewer/recordings/NAME.js) so they load from
+// file:// without fetch. The name is restricted to keep the path local.
+function loadBundled(name, at, then) {
+  const fail = (why) => { loadError = "Cannot load bundled recording " + name + ": " + why; render(); };
+  if (!/^[a-z0-9_]+$/.test(name)) return fail("invalid name");
+  const ready = () => {
+    const text = window.HFT_RECORDINGS && window.HFT_RECORDINGS[name];
+    if (typeof text !== "string") return fail("not found");
+    try { showRecording(text, at); } catch (error) { return fail(error.message); }
+    if (then) then();
+  };
+  if (window.HFT_RECORDINGS && window.HFT_RECORDINGS[name]) return ready();
+  const script = document.createElement("script");
+  script.src = "recordings/" + name + ".js";
+  script.onload = ready;
+  script.onerror = () => fail("recordings/" + name + ".js is not available here; open viewer/index.html from disk");
+  document.head.appendChild(script);
+}
+
+for (const percent of ReplayPlayback.SPEEDS) $("speed").appendChild(element("option", { value: percent }, percent / 100 + "\u00d7"));
+const togglePlay = () => control(() => (session.model.live ? playback.pause() : playback.toggle()));
+const stepBy = (delta) => control(() => {
+  playback.step(delta);
+  // Stepping past the newest entry of a live stream returns to live.
+  if (delta > 0 && session.source && session.model.cursor >= session.model.history.length - 1) session.model.goLive();
+});
+$("play").onclick = togglePlay;
+$("restart").onclick = () => control(() => playback.restart());
+$("back").onclick = () => stepBy(-1);
+$("forward").onclick = () => stepBy(1);
+$("speed").onchange = (event) => control(() => playback.setSpeed(Number(event.target.value)));
+$("live").onclick = () => control(() => { playback.pause(); session.model.goLive(); });
+$("scrub").oninput = (event) => control(() => playback.seek(Number(event.target.value)));
+document.addEventListener("keydown", (event) => {
+  const tag = event.target.tagName;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return; // their own keys (the slider seeks itself)
+  if (event.key === " " && tag === "BUTTON") return; // Space clicks the focused button already
+  if (event.key === " ") togglePlay();
+  else if (event.key === "ArrowLeft") stepBy(-1);
+  else if (event.key === "ArrowRight") stepBy(1);
+  else if (event.key === "Home") control(() => playback.restart());
+  else if (event.key === "End") control(() => playback.seek(session.model.history.length - 1));
+  else return;
+  event.preventDefault();
+});
+$("demo").onclick = () => loadBundled("partial_fill_then_cancel", 0);
+$("synthetic").onclick = () => loadBundled("synthetic_partial_fill_then_cancel", 0);
+$("synthetic-hops").onclick = () => loadBundled("synthetic_gateway_hops", 0);
+$("md-demo").onclick = () => loadBundled("md_gap_recovery", 0);
+$("file").onchange = async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    showRecording(await file.text(), 0);
+  } catch (error) {
+    // Shown on the page, not in a dialog; the previous view stays.
+    loadError = "Cannot open " + file.name + ": " + error.message + " The view still shows the previous replay.";
+  }
+  event.target.value = ""; // the same file can be opened again
+  schedule();
+};
+$("save").onclick = () => {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([session.model.toText()], { type: "application/x-ndjson" }));
+  link.download = "replay-" + new Date().toISOString().replace(/[:.]/g, "-") + ".jsonl";
+  link.click();
+  URL.revokeObjectURL(link.href);
+};
+
+// Live only when served by scripts/replay_live.py; from file:// it is offline.
+// ?demo=NAME[&at=N] opens a bundled recording instead (presentation and the
+// browser check, tests/replay_browser_check.py).
+const params = new URLSearchParams(location.search);
+if (params.has("demo")) {
+  // at=N, or at=N,M,... to seek through several positions in order.
+  const path = (params.get("at") || "0").split(",").map((v) => Number.parseInt(v, 10)).filter(Number.isInteger);
+  // speed=X (a multiple of 1x, for example 0.5 or 4) and play=1 start playback
+  // from that position once the recording has loaded, as a presenter would.
+  const speed = Math.round(Number(params.get("speed")) * 100);
+  if (ReplayPlayback.SPEEDS.includes(speed)) playback.setSpeed(speed);
+  loadBundled(params.get("demo"), path.length ? path : [0], () => {
+    if (params.get("play") === "1") control(() => playback.play());
+    // As a presenter would: click=dot clicks the message dot and click=dot-enter
+    // presses Enter on it; click=row:N clicks timeline row N, click=life:N
+    // lifecycle entry N and click=link:N a linked entry N.
+    const click = params.get("click") || "";
+    const target = /^dot(-enter)?$/.test(click) ? document.querySelector("#diagram .dot")
+      : /^row:\d+$/.test(click) ? document.querySelector("#rows tr[data-index='" + click.slice(4) + "']")
+      : /^life:\d+$/.test(click) ? document.querySelector("#lifecycle li[data-index='" + click.slice(5) + "']")
+      : /^link:\d+$/.test(click) ? document.querySelector("#links li[data-target='" + click.slice(5) + "']") : null;
+    if (target) {
+      target.dispatchEvent(click === "dot-enter" ? new KeyboardEvent("keydown", { key: "Enter", bubbles: true })
+        : new MouseEvent("click", { bubbles: true }));
+      // Draw now: a headless --dump-dom page may never run an animation frame.
+      render();
+    }
+  });
+} else if (location.protocol === "http:" || location.protocol === "https:") {
+  let currentSummary;
+  $("comparison-file").addEventListener("change", async (event) => {
+    const file = event.target.files[0];
+    const result = $("comparison-result");
+    if (!file) return;
+    if (file.size > 128 * 1024 || !currentSummary) {
+      result.textContent = "Select a metadata file under 128 KiB after the current run completes.";
+      return;
+    }
+    try {
+      const entries = (await file.text()).split(/\r?\n/).filter(line => line.includes("="));
+      const old = new Map(entries.map(line => {
+        const split = line.indexOf("=");
+        return [line.slice(0, split), line.slice(split + 1)];
+      }));
+      const key = "latency.ack.accepted.p99";
+      if (old.get("latency.unit") !== "ns" || old.get("result") !== "ok" ||
+          old.get("invariants") !== "ok" || old.get("planDigest") !== currentSummary.planDigest ||
+          !/^\d+$/.test(old.get(key)) || !/^\d+$/.test(currentSummary[key])) {
+        result.textContent = "Comparison requires valid accepted-order RTT from the same workload plan.";
+        return;
+      }
+      const previous = Number(old.get(key)) / 1000;
+      const current = Number(currentSummary[key]) / 1000;
+      result.textContent = "Accepted-order p99 · current " + current.toFixed(3) +
+        " µs · imported " + previous.toFixed(3) + " µs · difference " +
+        (current - previous).toFixed(3) + " µs";
+    } catch {
+      result.textContent = "Could not read trial metadata.";
+    }
+  });
+  let savedRuns = [];
+  let loadedRun;
+  $("saved-run").addEventListener("change", () => {
+    const run = savedRuns.find(candidate => candidate.run === $("saved-run").value);
+    const key = "latency.ack.accepted.p99";
+    if (!run || !currentSummary) return;
+    const previous = Number(run.summary[key] ?? NaN);
+    const current = Number(currentSummary[key] ?? NaN);
+    $("comparison-result").textContent =
+      run.summary.planDigest !== currentSummary.planDigest || !Number.isFinite(previous + current)
+        ? "These runs need a matching workload plan and accepted-order RTT."
+        : [
+          "Saved " + run.topology + " · " + run.summary["client.idle"] + "/" + run.summary["client.drainCap"] +
+            " · " + run.summary["latency.ack.accepted.count"] + " samples · p99 " + (previous / 1000).toFixed(3) + " µs",
+          "Current host-guest · " + currentSummary["client.idle"] + "/" + currentSummary["client.drainCap"] +
+            " · " + currentSummary["latency.ack.accepted.count"] + " samples · p99 " + (current / 1000).toFixed(3) + " µs",
+        ].join(" | ");
+  });
+  async function loadEvidence(run) {
+    if (loadedRun === run) return;
+    const [runs, histogram] = await Promise.all([
+      fetch("/runs").then(response => response.ok ? response.json() : []),
+      fetch("/distribution/" + encodeURIComponent(run)).then(response => response.ok ? response.json() : []),
+    ]);
+    savedRuns = runs.filter(item => item.run !== run);
+    const select = $("saved-run");
+    select.replaceChildren(element("option", {value: ""}, "Select a run"));
+    for (const item of savedRuns) {
+      select.append(element("option", {value: item.run}, item.run + " · " + item.topology));
+    }
+    const peak = Math.max(1, ...histogram.map(([, , count]) => count));
+    $("distribution").replaceChildren(...histogram.map(([lower, upper, count]) => {
+      const row = element("tr", {});
+      cell(row, lower / 1000 + "–<" + upper / 1000);
+      cell(row, count);
+      const plot = row.insertCell();
+      plot.append(element("meter", {min: 0, max: peak, value: count, "aria-label": count + " samples"}));
+      return row;
+    }));
+    if (!histogram.length) {
+      const row = element("tr", {});
+      cell(row, "Unavailable");
+      cell(row, "");
+      $("distribution").append(row);
+    }
+    loadedRun = run;
+  }
+  async function refreshSession() {
+    const panel = $("session-panel");
+    try {
+      const response = await fetch("/session", {cache: "no-store", signal: AbortSignal.timeout(2500)});
+      if (response.status === 404) return;
+      if (!response.ok) throw new Error("session unavailable");
+      const data = await response.json();
+      if (data.schema !== 1) return;
+      panel.hidden = false;
+      $("performance-nav").hidden = false;
+      $("session-title").textContent = [data.run, "Host → guest UDP", data.workload, data.state].filter(Boolean).join(" · ");
+      const rows = $("resources");
+      rows.replaceChildren();
+      const format = (n, divisor = 1) => Number.isFinite(n) ? (n / divisor).toFixed(1) : "—";
+      for (const role of ["host", "guest"]) {
+        const finished = data.state === "completed";
+        const s = (finished && data[role + "Active"]) || data[role] || {};
+        const stale = data.state === "running" && Date.now() - s.receivedMs > 3500;
+        const row = rows.insertRow();
+        const values = [role + (stale ? " (stale)" : finished ? " (last active)" : ""), Number.isFinite(s.cpuPct) ? format(s.cpuPct) + "%" : "—",
+          format(s.availableKiB, 1024), format(s.service?.VmRSS, 1024), format(s.rx_bytesPerSecond, 1024),
+          format(s.tx_bytesPerSecond, 1024), format(s.hft_commands_totalPerSecond),
+          format(s.hft_events_totalPerSecond), s.counters?.hft_backpressure_total ?? "—",
+          s.counters?.hft_timeouts_total ?? "—"];
+        for (const value of values) row.insertCell().textContent = value;
+      }
+      const plot = $("usage").getContext("2d");
+      plot.clearRect(0, 0, 600, 100);
+      for (const role of ["host", "guest"]) {
+        plot.fillStyle = role === "host" ? "#2980c2" : "#d67822";
+        (data[role + "History"] || []).forEach((sample, index) => {
+          if (Number.isFinite(sample.cpuPct)) {
+            plot.fillRect(20 * index + (role === "host" ? 0 : 9), 100 - sample.cpuPct, 8, sample.cpuPct);
+          }
+        });
+      }
+      const transport = $("transport-positions");
+      transport.replaceChildren();
+      const links = data.state === "running" ? (data.transport || []).filter(
+        link => Date.now() - link.sampledMs < 3500
+      ) : [];
+      for (const link of links) {
+        const row = transport.insertRow();
+        for (const value of [link.stream, link.endpoint, link.sent, link.received, link.backlogBytes ?? "—"]) {
+          row.insertCell().textContent = value;
+        }
+      }
+      if (!links.length) transport.insertRow().insertCell().textContent = "No matched live positions";
+      const m = data.summary;
+      currentSummary = m;
+      const result = $("session-result");
+      result.textContent = "Whole-run RTT available after a validated finish";
+      if (m) {
+        const count = Number(m["latency.ack.accepted.count"]);
+        const quantiles = ["50", "95", "99", "999"].map(q => ({
+          label: "p" + (q === "999" ? "99.9" : q),
+          value: Number(m["latency.ack.accepted.p" + q]),
+        }));
+        const profile = $("quantile-profile");
+        profile.replaceChildren();
+        const max = Math.max(1, ...quantiles.filter(q => Number.isFinite(q.value)).map(q => q.value));
+        for (const {label, value} of quantiles) {
+          const row = element("div", {class: "quantile"});
+          row.append(element("span", {}, label));
+          row.append(Number.isFinite(value)
+            ? element("meter", {min: 0, max, value, "aria-label": label + " latency"})
+            : element("span", {}));
+          row.append(element("output", {}, Number.isFinite(value) ? format(value, 1000) + " µs" : "Unavailable"));
+          profile.append(row);
+        }
+        result.textContent = "Accepted order RTT · " + count + " samples · " +
+          m.offeredRate + " offered / " + m.achievedAnswerRate +
+          " answers/s" + (count < 10000 ? " · Sparse p99.9 tail" : "");
+      }
+      if (data.state === "completed") void loadEvidence(data.run).catch(console.error);
+      if (data.stages) {
+        const stages = Object.entries(data.stages).map(([key, stat]) =>
+          key + " " + format(stat.p99Ns, 1000) + " (" + stat.count + ")");
+        if (stages.length) result.textContent += " · Guest p99 µs including warmup · " + stages.join(" · ");
+      }
+      if (["completed", "failed", "stopped"].includes(data.state)) return;
+    } catch {
+      if (!panel.hidden) $("session-title").textContent = "Session disconnected · retrying";
+    }
+    setTimeout(refreshSession, 1000);
+  }
+  refreshSession();
+  const source = new EventSource("events"); // reconnects with Last-Event-ID
+  session.attach(source);
+  // Ignore anything from a stream the session has closed (offline playback).
+  const live = () => session.source === source;
+  source.onopen = () => { if (live()) { session.model.connection = "live"; schedule(); } };
+  source.onerror = () => { if (live()) { session.model.connection = "disconnected"; schedule(); } };
+  source.onmessage = (event) => {
+    if (!live()) return;
+    try { session.model.add(JSON.parse(event.data)); } catch (error) { session.model.invalid++; }
+    schedule();
+  };
+}
+render();
+</script>
+</body>
+</html>
