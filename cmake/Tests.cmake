@@ -39,6 +39,9 @@ add_test(NAME replay_live_relay
 set_tests_properties(replay_live_relay PROPERTIES LABELS "unit;replay" TIMEOUT 60)
 # Viewer model check; optional because Node.js is not a project dependency.
 find_program(HFT_NODE node)
+if(HFT_REQUIRE_REPLAY_TESTS AND NOT HFT_NODE)
+  message(FATAL_ERROR "HFT_REQUIRE_REPLAY_TESTS is ON but node was not found; the replay viewer tests would not run")
+endif()
 if(HFT_NODE)
   add_test(NAME replay_viewer_model
     COMMAND "${HFT_NODE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay_viewer_test.js")
@@ -84,6 +87,9 @@ set_tests_properties(md_recovery_capture PROPERTIES LABELS "integration;replay;m
 # project dependency. Exit 77 (no browser) is reported as skipped.
 find_program(HFT_CHROME NAMES google-chrome google-chrome-stable chromium chromium-browser "Google Chrome"
   PATHS "/Applications/Google Chrome.app/Contents/MacOS" NO_CACHE)
+if(HFT_REQUIRE_REPLAY_TESTS AND NOT HFT_CHROME)
+  message(FATAL_ERROR "HFT_REQUIRE_REPLAY_TESTS is ON but no Chrome or Chromium was found; replay_browser would not run")
+endif()
 if(HFT_CHROME)
   add_test(NAME replay_browser
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay_browser_check.py" --chrome "${HFT_CHROME}")
@@ -190,7 +196,7 @@ set_tests_properties(local_workload_overload PROPERTIES ENVIRONMENT "HFT_TEST_OV
 
 # Python experiment controller (#30-#32) and bottleneck diagnosis (#35).
 # Pure logic runs as unit tests; anything that starts processes is integration.
-foreach(suite IN ITEMS experiment experiment_search diagnosis)
+foreach(suite IN ITEMS experiment experiment_search diagnosis session_sample host_session)
   add_test(NAME python_${suite}
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py")
   set_tests_properties(python_${suite} PROPERTIES LABELS "unit;experiment" TIMEOUT 30

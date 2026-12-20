@@ -9,4 +9,4 @@ Start with the [project overview](../README.md) or the [final report](../report/
 | Inspect a run | [Offline demo](operations/replay-demo.md) · [Live relay](operations/live-replay.md) · [Trace format](architecture/replay-format.md) · [Monitoring](../monitoring/README.md) |
 | Compare settings | [Workload](experiments/workload.md) · [Timing](experiments/measurement.md) · [Optimization](experiments/optimization.md) · [Diagnosis](experiments/diagnosis.md) |
 | Check the evidence | [Published study](../research/study/report.md) · [New campaigns](experiments/research.md) · [Verification](development/verification.md) |
-| Review deployment options | [Local VMs](../infra/vagrant/README.md) · [Cloud design](../infra/terraform/README.md) |
+| Review deployment options | [Host and guest](operations/host-guest.md) · [Local VMs](../infra/vagrant/README.md) · [Cloud design](../infra/terraform/README.md) |

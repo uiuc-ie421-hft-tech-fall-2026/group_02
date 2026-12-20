@@ -5,12 +5,12 @@ December 20, 2026 · Linux x86-64 · Local submission snapshot based on ffacf5a 
 | Check | Result |
 |---|---|
 | Debug, Release and ASan builds | All three built, including generated SBE codecs |
-| Python test discovery | 83 passed |
+| Python test discovery | 83 passed before host-session integration. After integration, 89 of 90 passed locally. The host-session HTTP test could not open a socket. |
 | C++ formatting | Passed with clang-format 18 |
 | Reference replay packaging | 13 tests passed, including verification of the captured order sequence |
 | Published evidence | Cohort statistics, supplemental observations and the four stored notebook plots checked by [verify.py](../../report/verify.py) |
-| Debug and Release CTest | 31 of 78 passed in each build. 47 failed in each. |
-| ASan CTest | 15 of 78 passed. 63 failed. A diagnostic repeat with leak detection disabled passed 31 of 78. |
+| Debug and Release CTest before host-session integration | 31 of 78 passed in each build. 47 failed in each. |
+| ASan CTest before host-session integration | 15 of 78 passed. 63 failed. A diagnostic repeat with leak detection disabled passed 31 of 78. |
 
 ## Outstanding checks
 

@@ -70,9 +70,8 @@ publication of its reconstructed book. Snapshot state and recovery checks cover
 the market-data view. The matching book lives separately in the exchange.
 
 The opt-in event tap records trading observations for replay. The relay and
-browser viewer support live observation and recorded traces. The December 18
-worktree adds a distributed session launcher, saved-run evidence browsing, and
-live Aeron position views. Keep the tap and relay outside baseline latency
+browser viewer support live observation and recorded traces. The distributed
+session launcher adds saved-run evidence browsing and live Aeron position views. Keep the tap and relay outside baseline latency
 measurements unless the experiment explicitly measures observation overhead.
 
 [Market-data protocol and recovery](market-data.md) · [Live replay](../operations/live-replay.md) ·
@@ -84,7 +83,7 @@ measurements unless the experiment explicitly measures observation overhead.
 | --- | --- | --- |
 | Local IPC | Trader and exchange share one native driver directory. Commands use streams 2001/2003 and replies use 2002/2004 by default. | [Local trading](../operations/local-trading.md) |
 | Same-host UDP | Separate driver directories and configured loopback UDP channels exercise the network transport on one Linux kernel. | [Research workflow](../experiments/research.md) |
-| Vagrant UDP | A driver per endpoint and private UDP routes. The historical guest comparison placed the trader on the host. | [Vagrant testbed](../../infra/vagrant/README.md) |
+| Vagrant UDP | A driver per endpoint and private UDP routes. Use two guests or a [host trader and guest exchange](../operations/host-guest.md). | [Vagrant testbed](../../infra/vagrant/README.md) |
 | GCP topology definition | Terraform describes a private network, guest instances, and firewall rules for the experiment topology. | [Terraform guide](../../infra/terraform/README.md) |
 
 A channel URI selects transport and endpoint. Stream ID distinguishes traffic

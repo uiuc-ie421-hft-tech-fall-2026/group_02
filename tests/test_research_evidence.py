@@ -5,11 +5,11 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from research.evidence import NAMES, parse_histograms, percentile, validate_accounting
+from research.evidence import LIFECYCLE_NAMES, NAMES, parse_histograms, percentile, validate_accounting
 
 
-def blocks():
-    for name in sorted(NAMES):
+def blocks(names=NAMES):
+    for name in sorted(names):
         yield (f"histogram={name} unit=ns lowest=1 highest=3600000000000 "
                "significantDigits=3 totalCount=1 overflow=0 overflowMaxNs=0")
         yield "2048 1"
@@ -21,6 +21,13 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(percentile(parse_histograms(blocks())["response.all"], 99_000, 1),
                          "2049")
         self.assertEqual(percentile(Counter(), 99_000, 0), "none")
+
+    def test_legacy_and_lifecycle_histogram_sets(self):
+        self.assertEqual(parse_histograms(blocks()).keys(), NAMES)
+        names = NAMES | LIFECYCLE_NAMES
+        self.assertEqual(parse_histograms(blocks(names)).keys(), names)
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            parse_histograms(blocks(names - {"ack.accepted"}))
 
     def test_corrupted_blocks(self):
         for replacement in ("2049 1", "2048 0", "2048 2", "2048 1 2048 1"):

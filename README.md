@@ -55,6 +55,6 @@ The controller kept yield with a drain cap of 64. The measured deployments share
 | [optimizer](optimizer), [research](research) | Bounded search, diagnostic rules, experiments and published evidence |
 | [viewer](viewer), [monitoring](monitoring) | Replay, live inspection and optional dashboards |
 | [scripts](scripts), [tests](tests), [cmake](cmake) | Launchers, verification and build support |
-| [Vagrant](infra/vagrant), [Terraform](infra/terraform) | Local VM testbed and undeployed Compute Engine design |
+| [Guest demo](docs/operations/host-guest.md), [Vagrant](infra/vagrant), [Terraform](infra/terraform) | Local VM testbed and undeployed Compute Engine design |
 
 See [contributing](CONTRIBUTING.md) for development checks.

@@ -17,6 +17,7 @@ OUTCOMES = ("accepted", "cancelled", "rejected")
 KINDS = ("response", "service")
 NAMES = {f"{kind}.{outcome}" for kind in KINDS for outcome in (*OUTCOMES, "all")}
 NAMES.update(("sendLag", "offer"))
+LIFECYCLE_NAMES = {"ack.accepted", "fill.partial", "fill.final"}
 QUANTILES = {"p50": 50_000, "p95": 95_000, "p99": 99_000, "p999": 99_900}
 
 
@@ -46,7 +47,7 @@ def parse_histograms(lines):
                     "invalid histogram header")
             header = dict(token.split("=", 1) for token in tokens)
             name = header.get("histogram")
-            require(name in NAMES and name not in result and header.get("unit") == "ns" and
+            require(name in NAMES | LIFECYCLE_NAMES and name not in result and header.get("unit") == "ns" and
                     header.get("lowest") == "1" and header.get("highest") == str(MAX_NS) and
                     header.get("significantDigits") == "3", "unknown histogram contract")
             count = integer(header.get("totalCount"), "totalCount")
@@ -65,7 +66,7 @@ def parse_histograms(lines):
                     f"{name}: invalid, duplicate or unordered bucket")
             buckets[low] = frequency
             previous = low
-    require(name is None and result.keys() == NAMES, "missing or truncated histogram block")
+    require(name is None and result.keys() in (NAMES, NAMES | LIFECYCLE_NAMES), "missing or truncated histogram block")
     return result
 
 
@@ -90,8 +91,10 @@ def validate_histograms(data, histograms):
         cohort = name.split(".")[-1] if "." in name else "sent"
         if cohort == "all":
             cohort = "responses"
-        require(count == integer(data.get(f"measurement.{cohort}"), cohort) and
-                str(count) == data.get(f"{key}.count"), f"{name}: measurement cohort mismatch")
+        if name not in LIFECYCLE_NAMES:
+            require(count == integer(data.get(f"measurement.{cohort}"), cohort),
+                    f"{name}: measurement cohort mismatch")
+        require(str(count) == data.get(f"{key}.count"), f"{name}: metadata count mismatch")
         require(data.get(f"{key}.overflow") == data.get(f"{key}.overflowMaxNs") == "0",
                 f"{name}: metadata overflow")
         for label, quantile in QUANTILES.items():
