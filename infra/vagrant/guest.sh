@@ -61,13 +61,19 @@ nproc
 free -m
 df -h /opt/hft /dev/shm
 timedatectl show -p NTPSynchronized || true
+if [[ $scenario == workload ]]; then
+  date -u +%s.%N
+  if command -v chronyc >/dev/null; then chronyc tracking || true; fi
+fi
 fixture=tests/fixtures/acceptance/partial_fill_then_cancel.txt
 sha256sum "$fixture"
-cat build/debug/dependency-manifest.txt
+preset=debug
+if [[ $scenario == workload ]]; then preset=release; fi
+cat "build/$preset/dependency-manifest.txt"
 echo "AERON_DIR=$runtime"
 export AERON_DIR="$runtime" AERON_THREADING_MODE=SHARED AERON_SPIES_SIMULATE_CONNECTION=false
 export AERON_TERM_BUFFER_LENGTH=65536 AERON_RCV_INITIAL_WINDOW_LENGTH=16384
-build=build/debug/bin
+build="build/$preset/bin"
 "$build/aeronmd_s" >"$state/driver.log" 2>&1 &
 driver=$!
 for ((i=0; i<100; i++)); do
@@ -86,6 +92,18 @@ args=(--aeron-dir "$runtime" --startup-timeout-ms "$startup_ms" --timeout-ms "$t
   --b-event-channel "aeron:udp?endpoint=$trader:18004|interface=$local_ip")
 printf '%s\n' "${args[@]}"
 case "$role:$scenario" in
+  exchange:workload)
+    "$build/local_exchange" "${args[@]}" &
+    ;;
+  trader:workload)
+    seed=$4 idle=$5 drain=$6
+    [[ $seed =~ ^(22|23|24|25|26|27)$ && $idle =~ ^(yield|spin)$ ]]
+    [[ $drain =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]]
+    sed "s/^seed=22$/seed=$seed/" configs/baseline.spec >"$state/workload.spec"
+    read -r revision <source-revision.txt
+    "$build/workload_trader" "${args[@]}" --workload "$state/workload.spec" --commit "$revision" \
+      --idle-strategy "$idle" --drain-cap "$drain" --results-dir "$state/results" &
+    ;;
   exchange:no-peer)
     "$build/local_exchange" "${args[@]}" &
     ;;
@@ -109,7 +127,7 @@ case "$role:$scenario" in
     ;;
 esac
 if [[ -z $service ]]; then service=$!; fi
-if [[ $role == exchange && $scenario =~ ^(happy|loss|reorder|slow-consumer)$ ]]; then
+if [[ $role == exchange && $scenario =~ ^(happy|loss|reorder|slow-consumer|workload)$ ]]; then
   while kill -0 "$service" 2>/dev/null && [[ ! -e $state/stop ]]; do sleep .1; done
   if [[ -e $state/stop ]]; then kill -TERM "$service"; fi
 fi

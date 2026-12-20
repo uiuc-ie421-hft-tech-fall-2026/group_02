@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Open-loop workload over the real trading loop (issue #22, docs/workload.md):
+# Open-loop workload over the real trading loop (issue #22, docs/experiments/workload.md):
 # native Aeron driver, local_exchange and workload_trader over IPC.
 #   steady | burst  one run; the trader's accounting must reconcile with the
 #                   exchange's processed command and event counts.
@@ -8,7 +8,7 @@
 #   overload        the exchange is paused for 1.5 s mid-measurement; failed
 #                   sends, timeouts and late responses must all be counted.
 #   diagnostic      one run of $HFT_BASELINE_SPEC into the given directory (issue
-#                   #35, docs/diagnosis.md). Reconciled like baseline, but send
+#                   #35, docs/experiments/diagnosis.md). Reconciled like baseline, but send
 #                   failures, unsent commands and timeouts are recorded, not fatal.
 # Every run also writes latency histograms (issue #23) under the build tree's
 # logs directory; their sample counts must reconcile with the accounting.
@@ -35,12 +35,28 @@ for ((i=0; i<${#tuning[@]}; i+=2)); do
   case ${tuning[i]} in --idle-strategy|--drain-cap) ;; *) echo "Unknown tuning flag: ${tuning[i]}" >&2; exit 2;; esac
 done
 case "$scenario" in
-  baseline) spec="${HFT_BASELINE_SPEC:-$root/scripts/baseline.spec}" ;;
+  baseline) spec="${HFT_BASELINE_SPEC:-$root/configs/baseline.spec}" ;;
   diagnostic) spec="${HFT_BASELINE_SPEC:?diagnostic requires HFT_BASELINE_SPEC}" ;;
   steady|burst|overload) spec="$root/tests/fixtures/workload/$scenario.txt" ;;
   repeat) spec="$root/tests/fixtures/workload/repeat.txt" ;;
   *) echo "Unknown scenario: $scenario" >&2; exit 2 ;;
 esac
+driver_cpu=() exchange_cpu=() trader_cpu=()
+for role in driver exchange trader; do
+  case "$role" in
+    driver) cpu=${HFT_RESEARCH_DRIVER_CPU:-};;
+    exchange) cpu=${HFT_RESEARCH_EXCHANGE_CPU:-};;
+    trader) cpu=${HFT_RESEARCH_TRADER_CPU:-};;
+  esac
+  if [[ -n $cpu ]]; then
+    [[ $cpu =~ ^(0|[1-9][0-9]{0,5})$ ]] || { echo "Invalid $role CPU" >&2; exit 2; }
+    case "$role" in
+      driver) driver_cpu=(taskset -c "$cpu");;
+      exchange) exchange_cpu=(taskset -c "$cpu");;
+      trader) trader_cpu=(taskset -c "$cpu");;
+    esac
+  fi
+done
 mkdir -p "$build/logs"
 if [[ $scenario == baseline || $scenario == diagnostic ]]; then
   mkdir "$logs"
@@ -49,23 +65,25 @@ else
 fi
 runtime=$(mktemp -d /tmp/hft-local-workload.XXXXXXXX)
 test_metrics_dir=
-if [[ $scenario == overload && ${HFT_TEST_OVERLOAD_METRICS:-} == 1 ]]; then
-  test_metrics_dir=$(mktemp -d /dev/shm/hft-workload-metrics.XXXXXXXX)
-  export HFT_METRICS_DIR="$test_metrics_dir"
-fi
-pids=()
 stop_children() {
   local pid
-  for pid in "${pids[@]}"; do kill -CONT "$pid" 2>/dev/null || true; kill -TERM "$pid" 2>/dev/null || true; done
+  local -a owned
+  # A previously waited child may no longer own its former numerical PID.
+  # Consult the shell's running and stopped jobs before sending signals.
+  mapfile -t owned < <(jobs -pr; jobs -ps)
+  for pid in "${owned[@]}"; do
+    kill -CONT "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+  done
   for ((i=0; i<20; ++i)); do
-    local alive=0
-    for pid in "${pids[@]}"; do kill -0 "$pid" 2>/dev/null && alive=1; done
-    ((alive)) || break
+    mapfile -t owned < <(jobs -pr; jobs -ps)
+    (("${#owned[@]}")) || return 0
     sleep 0.1
   done
-  for pid in "${pids[@]}"; do kill -KILL "$pid" 2>/dev/null || true; done
-  for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+  for pid in "${owned[@]}"; do kill -KILL "$pid" 2>/dev/null || true; done
+  for pid in "${owned[@]}"; do wait "$pid" 2>/dev/null || true; done
 }
+
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
@@ -80,17 +98,44 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-env -i PATH="$PATH" AERON_DIR="$runtime/aeron" AERON_THREADING_MODE=SHARED \
-  AERON_DIR_DELETE_ON_START=false AERON_DIR_DELETE_ON_SHUTDOWN=false \
-  AERON_IPC_TERM_BUFFER_LENGTH=65536 "$build/bin/aeronmd_s" >"$logs/driver.log" 2>&1 &
-driver=$!; pids+=("$driver")
-for ((i=0;i<100;++i)); do
-  kill -0 "$driver" 2>/dev/null || { echo 'Driver exited during startup' >&2; exit 1; }
-  [[ -s $runtime/aeron/cnc.dat ]] && break
-  sleep 0.1
-done
-[[ -s $runtime/aeron/cnc.dat ]] || { echo 'Driver readiness timeout' >&2; exit 1; }
-args=(--aeron-dir "$runtime/aeron" --startup-timeout-ms 10000 --timeout-ms 5000)
+if [[ $scenario == overload && ${HFT_TEST_OVERLOAD_METRICS:-} == 1 ]]; then
+  test_metrics_dir=$(mktemp -d /dev/shm/hft-workload-metrics.XXXXXXXX)
+  export HFT_METRICS_DIR="$test_metrics_dir"
+fi
+
+start_driver() {
+  local directory=$1 log=$2
+  env -i PATH="$PATH" AERON_DIR="$directory" AERON_THREADING_MODE=SHARED \
+    AERON_DIR_DELETE_ON_START=false AERON_DIR_DELETE_ON_SHUTDOWN=false \
+    AERON_IPC_TERM_BUFFER_LENGTH=65536 "${udp_env[@]}" \
+    "${driver_cpu[@]}" "$build/bin/aeronmd_s" >"$log" 2>&1 &
+  driver=$!
+  for ((i=0; i<100; ++i)); do
+    kill -0 "$driver" 2>/dev/null || { echo 'Driver exited during startup' >&2; exit 1; }
+    [[ -s $directory/cnc.dat ]] && break
+    sleep 0.1
+  done
+  [[ -s $directory/cnc.dat ]] || { echo 'Driver readiness timeout' >&2; exit 1; }
+}
+
+channels=() udp_env=() trader_driver_args=()
+trader_directory="$runtime/aeron"
+case "${HFT_RESEARCH_TRANSPORT:-ipc}" in
+  ipc) ;;
+  udp-loopback)
+    source "$root/scripts/local_udp_channels.sh"
+    setup_loopback_channels "$root"
+    printf '%s\n' "${channels[@]}" >"$logs/channels.log"
+    udp_env=(AERON_TERM_BUFFER_LENGTH=65536 AERON_SPIES_SIMULATE_CONNECTION=false
+             AERON_RCV_INITIAL_WINDOW_LENGTH=16384)
+    trader_directory="$runtime/trader-aeron"
+    start_driver "$trader_directory" "$logs/trader-driver.log"
+    trader_driver_args=(--trader-driver "$driver" --trader-aeron-dir "$trader_directory")
+    ;;
+  *) echo 'Unsupported research transport' >&2; exit 2 ;;
+esac
+start_driver "$runtime/aeron" "$logs/driver.log"
+args=(--startup-timeout-ms 10000 --timeout-ms 5000 "${channels[@]}")
 # Identity of uncommitted tracked changes; untracked files are not included.
 # clean: no diff; a SHA-256: a diff; unknown: no usable Git metadata (for example
 # a source archive without .git, or one unpacked inside another repository).
@@ -110,15 +155,49 @@ fi
 
 value() { sed -n "s/^$2=//p" "$1"; }
 
+# Only called for a child started by this launcher in the overload scenario.
+signal_exchange() {
+  if [[ ${HFT_RESEARCH_TIMELINE:-0} != 1 ]]; then
+    kill "-$1" "$2"
+    case $1 in
+      STOP) echo "paused exchange at $(date +%s%N)" ;;
+      CONT) echo "resumed exchange at $(date +%s%N)" ;;
+    esac
+    return
+  fi
+  python3 - "$1" "$2" <<'PYTHON'
+import json
+import os
+import signal
+import sys
+import time
+
+action, pid = sys.argv[1:]
+before = time.monotonic_ns()
+os.kill(int(pid), {"STOP": signal.SIGSTOP, "CONT": signal.SIGCONT}[action])
+after = time.monotonic_ns()
+print(json.dumps({"signal": action, "beforeNs": before, "afterNs": after}))
+PYTHON
+}
+
 # run <tag>: one exchange and one trader. Leaves $logs/<tag>-*.log and metadata.
 run() {
   local tag=$1
-  "$build/bin/local_exchange" "${args[@]}" >"$logs/$tag-exchange.log" 2>&1 &
-  local exchange=$!; pids+=("$exchange")
-  "$build/bin/workload_trader" "${args[@]}" --workload "$spec" "${tuning[@]}" \
+  "${exchange_cpu[@]}" "$build/bin/local_exchange" --aeron-dir "$runtime/aeron" "${args[@]}" >"$logs/$tag-exchange.log" 2>&1 &
+  local exchange=$!
+  "${trader_cpu[@]}" "$build/bin/workload_trader" --aeron-dir "$trader_directory" "${args[@]}" --workload "$spec" "${tuning[@]}" \
     --metadata-out "$logs/$tag-metadata.txt" --results-dir "$logs/$tag-results" \
     --commit "$commit" --commit-diff "$commit_diff" >"$logs/$tag-trader.log" 2>&1 &
-  local trader=$!; pids+=("$trader")
+  local trader=$!
+  if [[ ${HFT_RESEARCH_RESOURCES:-0} == 1 ]]; then
+    local -a environment_args=()
+    if [[ ${HFT_RESEARCH_HOST_ENVIRONMENT:-0} == 1 ]]; then
+      environment_args=(--host-environment)
+    fi
+    python3 "$root/research/resources.py" "$driver" "$exchange" "$trader" \
+      --aeron-reader "$build/bin/aeron_positions" --aeron-dir "$runtime/aeron" \
+      "${trader_driver_args[@]}" "${environment_args[@]}" >"$logs/$tag-resources.jsonl" 2>"$logs/$tag-resources.err" &
+  fi
   if [[ $scenario == overload ]]; then
     for ((i=0;i<100;++i)); do
       grep -q '^WORKLOAD READY' "$logs/$tag-trader.log" && break
@@ -126,8 +205,7 @@ run() {
     done
     grep -q '^WORKLOAD READY' "$logs/$tag-trader.log" || { echo 'trader not ready' >&2; exit 1; }
     sleep 0.5
-    kill -STOP "$exchange"
-    echo "paused exchange at $(date +%s%N)" >"$logs/$tag-pause.log"
+    signal_exchange STOP "$exchange" >"$logs/$tag-pause.log"
     if [[ -n $test_metrics_dir ]]; then
       "$build/bin/metrics_export" "$test_metrics_dir" >"$logs/live.prom"
       grep -Eq '^hft_commands_total\{service="local_exchange"\} [1-9][0-9]*$' "$logs/live.prom"
@@ -135,8 +213,7 @@ run() {
       if "$build/bin/metrics_export" "$test_metrics_dir/missing"; then exit 1; fi
     fi
     sleep 1.5
-    kill -CONT "$exchange"
-    echo "resumed exchange at $(date +%s%N)" >>"$logs/$tag-pause.log"
+    signal_exchange CONT "$exchange" >>"$logs/$tag-pause.log"
   fi
   local status=0
   wait "$trader" || status=$?
